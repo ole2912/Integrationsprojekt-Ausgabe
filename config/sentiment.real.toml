@@ -1,0 +1,19 @@
+# SENTIMENT_MODE=real (Default, Variante C – wie die Sentiment-Gruppe selbst):
+#  - Jev über OpenRouter: OPENROUTER_API_KEY in .env (~0,000017 USD je Text)
+#  - LLM (nur bei Uneinigkeit der Erstbewerter): Ollama nativ auf dem Mac mit dem
+#    Modell der Gruppe (qwen3.8:27b-mlx, `ollama pull`), erreichbar über host.docker.internal
+# Provider-Optionen gehen in die Cache-Identität ein -> nur Abweichungen setzen.
+
+[database]
+source_schema = "reddit"
+target_schema = "sentiment"
+
+[pipeline]
+# Kostenbremse je Lauf (Rest folgt im nächsten Lauf) – bewusst erhöhen.
+max_posts = 20
+max_comments = 50
+batch_size = 50
+max_workers = 2
+
+[providers.llm.options]
+host = "http://host.docker.internal:11434"
