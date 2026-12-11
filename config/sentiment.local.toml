@@ -1,0 +1,25 @@
+# SENTIMENT_MODE=local (Default): komplett kostenlos, nichts verlässt den Rechner.
+#  - Jev-Provider zeigt auf services/jev_local.py (Jev-kompatible API, gerechnet mit Ollama).
+#    Eigener Modellname -> eigene Cache-Identität, nie mit echten Jev-Ergebnissen verwechselbar.
+#    Der API-Key ist ein Platzhalter aus JEV_LOCAL_API_KEY; ein echter OpenRouter-Key wird nie benutzt.
+#  - LLM-Eskalation: Ollama nativ auf dem Mac (qwen3.8:27b-mlx, `ollama pull`).
+#  - Lexical und beide Encoder laufen wie bei der Gruppe im Container.
+
+[database]
+source_schema = "reddit"
+target_schema = "sentiment"
+
+[pipeline]
+# Jeder Text läuft durch das lokale LLM (Jev-Ersatz) -> Läufe klein halten; Rest folgt im nächsten Lauf.
+max_posts = 20
+max_comments = 50
+batch_size = 50
+max_workers = 2
+
+[providers.jev.options]
+model = "local/jev-ollama-qwen3.8-27b"
+base_url = "http://127.0.0.1:18435"
+api_key_env = "JEV_LOCAL_API_KEY"
+
+[providers.llm.options]
+host = "http://host.docker.internal:11434"

@@ -1,0 +1,42 @@
+# Blindspot Monitor – C1: ein Container mit allen Komponenten (siehe docs/decision-log.md).
+# Die Gruppen-Repos liegen als Nachbarordner neben diesem Repo (Pfade in .env überschreibbar).
+name: blindspot
+
+services:
+  blindspot:
+    build:
+      context: .
+      additional_contexts:
+        heise: ${HEISE_REPO:-../fhdw-ip-heise-import-refactoring}
+        reddit: ${REDDIT_REPO:-../reddit-integrationsprojekt-master}
+        sentiment: ${SENTIMENT_REPO:-../Master_Q3_26_IP_Sentiment-main}
+        dashboard: ${DASHBOARD_REPO:-../blindspot-dashboard}
+    image: blindspot-monitor:local
+    container_name: blindspot
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NEWS_INGESTION_SCHEDULE: ${NEWS_INGESTION_SCHEDULE:-}
+      NEWS_CLUSTERING_SCHEDULE: ${NEWS_CLUSTERING_SCHEDULE:-}
+      REDDIT_INGESTION_SCHEDULE: ${REDDIT_INGESTION_SCHEDULE:-}
+      SENTIMENT_MODE: ${SENTIMENT_MODE:-local}
+      JEV_LOCAL_MODEL: ${JEV_LOCAL_MODEL:-qwen3.8:27b-mlx}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      VNC_PASSWORD: ${VNC_PASSWORD:-blindspot}
+      RH_CAPTCHA_MANUAL_TIMEOUT_SECONDS: ${RH_CAPTCHA_MANUAL_TIMEOUT_SECONDS:-1800}
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"        # Airflow UI / API
+      - "127.0.0.1:${DASHBOARD_PORT:-8050}:8050"      # Dashboard
+      - "127.0.0.1:${VNC_PORT:-5900}:5900"            # VNC für Reddit-Captchas
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-15432}:5432" # optional: psql/DBeaver vom Host
+    volumes:
+      - blindspot-data:/var/lib/blindspot
+    extra_hosts:
+      - "host.docker.internal:host-gateway"           # Ollama nativ auf dem Mac (SENTIMENT_MODE=local/real)
+    shm_size: 2gb                                     # Chromium
+    stop_grace_period: 90s
+    restart: unless-stopped
+
+volumes:
+  blindspot-data:

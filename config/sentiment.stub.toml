@@ -1,0 +1,21 @@
+# SENTIMENT_MODE=stub (Default): kostenlos, Jev und Ollama werden durch
+# stubs/sentiment_stub.py ersetzt. Lexical und beide Encoder laufen echt.
+# DB-URL kommt aus HYBRID_SENTIMENT_DATABASE_URL (siehe docker/supervisord.conf).
+
+[database]
+source_schema = "reddit"
+target_schema = "sentiment"
+
+[pipeline]
+# Lokal klein halten; leer lassen = unbegrenzt.
+max_posts = 50
+max_comments = 200
+batch_size = 50
+max_workers = 2
+
+[providers.jev.options]
+base_url = "http://127.0.0.1:18434/jev"
+api_key_env = "OPENROUTER_API_KEY"
+
+[providers.llm.options]
+host = "http://127.0.0.1:18434"

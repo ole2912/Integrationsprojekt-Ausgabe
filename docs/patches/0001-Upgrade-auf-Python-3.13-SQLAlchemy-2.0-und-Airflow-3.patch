@@ -1,0 +1,404 @@
+From 4fe9106832073d07c51379af9684799130e5cfc3 Mon Sep 17 00:00:00 2001
+From: Blindspot Integration <integration@blindspot.local>
+Date: Fri, 11 Dec 2026 11:30:15 +0100
+Subject: [PATCH] Upgrade auf Python 3.13, SQLAlchemy 2.0 und Airflow 3.4
+
+Angleichung an den gemeinsamen Stack des Blindspot Monitors (Reddit- und
+Sentiment-Komponente laufen bereits auf Python 3.13 / SQLAlchemy 2 /
+Airflow-3-SDK; Airflow 3.4 verlangt SQLAlchemy >= 2.0.50).
+
+- requirements.txt: Python-3.13-taugliche Versionen (torch 2.15 CPU,
+  transformers 5, sentence-transformers 6, BERTopic 0.17, numpy 2,
+  pandas 3, SQLAlchemy 2.0.59 (<2.1) gemaess Airflow-3.4-Constraints)
+- Dataset -> airflow.sdk.Asset, DAG-Imports auf airflow.sdk
+- local_embeddings: snapshot_download aus huggingface_hub
+  (sentence_transformers.util.snapshot_download existiert nicht mehr)
+- Dockerfile: apache/airflow:3.4.0-python3.13
+- docker-compose: api-server statt webserver, eigener dag-processor,
+  Execution-API, Simple Auth Manager statt `airflow users create`
+- README/Tests an die neuen Dienstnamen angepasst
+
+Verifiziert: Unit-Tests (85, inkl. DB-Integration gegen pgvector/pg16),
+Migrationen idempotent im Schema aktualitaet, End-to-End RSS -> Scraping
+-> Embedding -> BERTopic-Clustering, DAG-Parsing und pip check im Image.
+---
+ Dockerfile                            | 30 ++++++++---------
+ README.md                             | 28 ++++++++--------
+ dags/article_ingestion_dag.py         |  3 +-
+ dags/clustering_dag.py                |  2 +-
+ docker-compose.yaml                   | 46 +++++++++++++++++----------
+ requirements.txt                      | 42 ++++++++++++------------
+ src/analysis/datasets.py              |  4 +--
+ src/embeddings/local_embeddings.py    | 14 ++++----
+ tests/test_compose_database_config.py |  6 ++--
+ 9 files changed, 94 insertions(+), 81 deletions(-)
+
+diff --git a/Dockerfile b/Dockerfile
+index e99de14..c76310a 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -1,15 +1,8 @@
+-FROM apache/airflow:2.7.3-python3.11
++FROM apache/airflow:3.4.0-python3.13
+ 
+ USER root
+ 
+-# Airflow 2.7 is based on Bullseye and already carries matching dated snapshot
+-# sources as comments. Use those reproducible sources because the rolling
+-# Bullseye security indexes no longer consistently match their package pool.
+-RUN sed -i -e '/^deb /d' \
+-        -e 's|^# deb http://snapshot|deb [check-valid-until=no] http://snapshot|' \
+-        /etc/apt/sources.list \
+-    && rm -f /etc/apt/sources.list.d/*.list \
+-    && apt-get -o Acquire::Check-Valid-Until=false update \
++RUN apt-get update \
+     && apt-get install -y --no-install-recommends \
+     build-essential \
+     && apt-get clean \
+@@ -21,18 +14,23 @@ RUN sed -i -e '/^deb /d' \
+ RUN mkdir -p /home/airflow/.cache/sentence_transformers \
+     && chown -R airflow:root /home/airflow/.cache
+ 
++ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
++RUN mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" \
++    && chown airflow:root "$PLAYWRIGHT_BROWSERS_PATH"
++
+ USER airflow
+ 
+-# Copy requirements and install Python dependencies
++# Copy requirements and install Python dependencies next to the preinstalled
++# Airflow distribution.
+ COPY requirements.txt /tmp/requirements.txt
+-RUN pip install --no-cache-dir -r /tmp/requirements.txt
++RUN pip install --no-cache-dir "apache-airflow==${AIRFLOW_VERSION}" -r /tmp/requirements.txt \
++    && python -m playwright install chromium
+ 
+-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+ USER root
+-RUN mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" \
+-    && PYTHONPATH=/home/airflow/.local/lib/python3.11/site-packages \
+-        python -m playwright install --with-deps chromium \
+-    && chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH"
++RUN python -m playwright install-deps chromium \
++    && chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" \
++    && apt-get clean \
++    && rm -rf /var/lib/apt/lists/*
+ USER airflow
+ 
+ # Copy application source code
+diff --git a/README.md b/README.md
+index 38d70cf..edd5730 100644
+--- a/README.md
++++ b/README.md
+@@ -106,7 +106,8 @@ docker compose up --no-build -d --remove-orphans
+ | Airflow-Datenbank | `localhost:5432` | `airflow` / `airflow` |
+ 
+ Eine `.env`-Datei ist optional. Für produktive Nutzung sollten mindestens
+-`AIRFLOW__CORE__FERNET_KEY`, `AIRFLOW__WEBSERVER__SECRET_KEY` und die
++`AIRFLOW__CORE__FERNET_KEY`, `AIRFLOW__API__SECRET_KEY`,
++`AIRFLOW__API_AUTH__JWT_SECRET` und die
+ Datenbankkennwörter gesetzt werden.
+ 
+ Wichtige Analyseparameter:
+@@ -220,7 +221,7 @@ docker compose stop
+ docker compose start
+ 
+ # Anwendungsdienste neu starten
+-docker compose restart airflow-webserver airflow-scheduler streamlit-dashboard
++docker compose restart airflow-apiserver airflow-scheduler streamlit-dashboard
+ 
+ # Container und Netzwerk entfernen; Daten-Volumes bleiben erhalten
+ docker compose down
+@@ -246,8 +247,9 @@ docker compose logs -f --tail=200 streamlit-dashboard
+ Die Airflow-Oberfläche ist unter http://localhost:8080 erreichbar. Mit den
+ Standardwerten lautet der Zugang `admin` / `admin`. Abweichende Werte können
+ vor der Ersteinrichtung in `.env` über `AIRFLOW_ADMIN_USERNAME` und
+-`AIRFLOW_ADMIN_PASSWORD` gesetzt werden; ein bereits angelegter Benutzer wird
+-durch eine spätere Änderung dieser Variablen nicht automatisch aktualisiert.
++`AIRFLOW_ADMIN_PASSWORD` gesetzt werden; eine bereits angelegte Passwortdatei
++(Volume `airflow-auth`) wird durch eine spätere Änderung dieser Variablen nicht
++automatisch aktualisiert.
+ 
+ In der DAG-Übersicht müssen `article_ingestion` und `topic_clustering` aktiviert
+ sein. Der Schalter neben einem DAG pausiert beziehungsweise aktiviert dessen
+@@ -272,25 +274,25 @@ Dieselben Aktionen sind über die Airflow-CLI möglich:
+ 
+ ```bash
+ # Beide DAGs aktivieren
+-docker compose exec airflow-webserver airflow dags unpause article_ingestion
+-docker compose exec airflow-webserver airflow dags unpause topic_clustering
++docker compose exec airflow-apiserver airflow dags unpause article_ingestion
++docker compose exec airflow-apiserver airflow dags unpause topic_clustering
+ 
+ # Ingestion anstoßen
+-docker compose exec airflow-webserver airflow dags trigger article_ingestion
++docker compose exec airflow-apiserver airflow dags trigger article_ingestion
+ 
+ # Nur die vorhandenen Artikel erneut analysieren
+-docker compose exec airflow-webserver airflow dags trigger topic_clustering
++docker compose exec airflow-apiserver airflow dags trigger topic_clustering
+ 
+ # Letzte Läufe anzeigen
+-docker compose exec airflow-webserver airflow dags list-runs -d article_ingestion
+-docker compose exec airflow-webserver airflow dags list-runs -d topic_clustering
++docker compose exec airflow-apiserver airflow dags list-runs article_ingestion
++docker compose exec airflow-apiserver airflow dags list-runs topic_clustering
+ 
+ # Taskzustände eines konkreten Laufs anzeigen
+-docker compose exec airflow-webserver airflow tasks states-for-dag-run article_ingestion <run_id>
++docker compose exec airflow-apiserver airflow tasks states-for-dag-run article_ingestion <run_id>
+ 
+ # Automatische Ausführung pausieren
+-docker compose exec airflow-webserver airflow dags pause article_ingestion
+-docker compose exec airflow-webserver airflow dags pause topic_clustering
++docker compose exec airflow-apiserver airflow dags pause article_ingestion
++docker compose exec airflow-apiserver airflow dags pause topic_clustering
+ ```
+ 
+ Ein manuell gestarteter pausierter DAG bleibt in Airflow auf `queued`. Er muss
+diff --git a/dags/article_ingestion_dag.py b/dags/article_ingestion_dag.py
+index 2d4a2b8..7a01651 100644
+--- a/dags/article_ingestion_dag.py
++++ b/dags/article_ingestion_dag.py
+@@ -8,8 +8,7 @@ from datetime import timedelta
+ from typing import Any, Dict, List
+ 
+ import pendulum
+-from airflow.decorators import dag, task
+-from airflow.operators.python import get_current_context
++from airflow.sdk import dag, get_current_context, task
+ 
+ 
+ sys.path.insert(0, "/opt/airflow")
+diff --git a/dags/clustering_dag.py b/dags/clustering_dag.py
+index 5ff1fdf..891d586 100644
+--- a/dags/clustering_dag.py
++++ b/dags/clustering_dag.py
+@@ -7,7 +7,7 @@ import sys
+ from datetime import timedelta
+ 
+ import pendulum
+-from airflow.decorators import dag, task
++from airflow.sdk import dag, task
+ 
+ 
+ sys.path.insert(0, "/opt/airflow")
+diff --git a/docker-compose.yaml b/docker-compose.yaml
+index cb52627..595a4e7 100644
+--- a/docker-compose.yaml
++++ b/docker-compose.yaml
+@@ -8,7 +8,11 @@ x-airflow-common: &airflow-common
+     - AIRFLOW__CORE__FERNET_KEY=${AIRFLOW__CORE__FERNET_KEY:-}
+     - AIRFLOW__CORE__LOAD_EXAMPLES=False
+     - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres/${POSTGRES_DB:-airflow}
+-    - AIRFLOW__WEBSERVER__SECRET_KEY=${AIRFLOW__WEBSERVER__SECRET_KEY:-development-only-change-me}
++    - AIRFLOW__API__SECRET_KEY=${AIRFLOW__API__SECRET_KEY:-development-only-change-me}
++    - AIRFLOW__API_AUTH__JWT_SECRET=${AIRFLOW__API_AUTH__JWT_SECRET:-development-only-change-me-jwt-secret-32b}
++    - AIRFLOW__CORE__EXECUTION_API_SERVER_URL=http://airflow-apiserver:8080/execution/
++    - AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS=${AIRFLOW_ADMIN_USERNAME:-admin}:admin
++    - AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE=/opt/airflow/auth/passwords.json
+     - EMBEDDINGS_MODEL=${EMBEDDINGS_MODEL:-sentence-transformers/paraphrase-multilingual-mpnet-base-v2}
+     - EMBEDDINGS_DEVICE=${EMBEDDINGS_DEVICE:-cpu}
+     - EMBEDDING_BATCH_SIZE=${EMBEDDING_BATCH_SIZE:-32}
+@@ -50,6 +54,7 @@ x-airflow-common: &airflow-common
+     - ./dags:/opt/airflow/dags
+     - ./src:/opt/airflow/src
+     - ./logs:/opt/airflow/logs
++    - airflow-auth:/opt/airflow/auth
+     - sentence-transformers-cache:/home/airflow/.cache/sentence_transformers
+   depends_on:
+     postgres:
+@@ -99,18 +104,12 @@ services:
+         set -e
+         airflow db migrate
+         python /opt/airflow/src/database_connector/init_db.py
+-        admin_username="${AIRFLOW_ADMIN_USERNAME:-admin}"
+-        if ! airflow users list --output json | python -c \
+-          'import json, sys; name = sys.argv[1]; raise SystemExit(not any(row.get("username") == name for row in json.load(sys.stdin)))' \
+-          "$${admin_username}"
+-        then
+-          airflow users create \
+-            --username "$${admin_username}" \
+-            --firstname "${AIRFLOW_ADMIN_FIRSTNAME:-Admin}" \
+-            --lastname "${AIRFLOW_ADMIN_LASTNAME:-User}" \
+-            --role Admin \
+-            --email "${AIRFLOW_ADMIN_EMAIL:-admin@example.com}" \
+-            --password "${AIRFLOW_ADMIN_PASSWORD:-admin}"
++        # Airflow 3 uses the Simple Auth Manager; an existing password file is
++        # kept so later changes of AIRFLOW_ADMIN_PASSWORD do not apply silently.
++        if [ ! -s /opt/airflow/auth/passwords.json ]; then
++          python -c 'import json, sys; print(json.dumps({sys.argv[1]: sys.argv[2]}))' \
++            "${AIRFLOW_ADMIN_USERNAME:-admin}" "${AIRFLOW_ADMIN_PASSWORD:-admin}" \
++            > /opt/airflow/auth/passwords.json
+         fi
+     depends_on:
+       postgres:
+@@ -118,13 +117,13 @@ services:
+       postgres-articles:
+         condition: service_healthy
+ 
+-  airflow-webserver:
++  airflow-apiserver:
+     <<: *airflow-common
+-    command: webserver
++    command: api-server
+     ports:
+       - "8080:8080"
+     healthcheck:
+-      test: ["CMD-SHELL", "curl --fail http://localhost:8080/health"]
++      test: ["CMD-SHELL", "curl --fail http://localhost:8080/api/v2/monitor/health"]
+       interval: 30s
+       timeout: 10s
+       retries: 5
+@@ -136,7 +135,19 @@ services:
+     <<: *airflow-common
+     command: scheduler
+     healthcheck:
+-      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname $(hostname)"]
++      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --local"]
++      interval: 30s
++      timeout: 10s
++      retries: 5
++    depends_on:
++      airflow-init:
++        condition: service_completed_successfully
++
++  airflow-dag-processor:
++    <<: *airflow-common
++    command: dag-processor
++    healthcheck:
++      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --local"]
+       interval: 30s
+       timeout: 10s
+       retries: 5
+@@ -176,3 +187,4 @@ volumes:
+   postgres-data:
+   postgres-articles-data:
+   sentence-transformers-cache:
++  airflow-auth:
+diff --git a/requirements.txt b/requirements.txt
+index 2af72a4..987032d 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,23 +1,23 @@
+ --extra-index-url https://download.pytorch.org/whl/cpu
+ 
+-feedparser==6.0.10
+-beautifulsoup4==4.12.2
+-httpx==0.25.2
+-playwright==1.55.0
+-bertopic==0.15.0
+-scikit-learn==1.3.2
+-numpy==1.26.2
+-pandas==2.1.4
+-sqlalchemy==1.4.52
+-psycopg2-binary==2.9.9
+-streamlit==1.29.0
+-plotly==5.18.0
+-pgvector==0.2.4
+-lxml==4.9.4
+-hdbscan==0.8.33
+-umap-learn==0.5.5
+-sentence-transformers==2.2.2
+-transformers==4.35.2
+-huggingface-hub==0.19.4
+-torch==2.1.2
+-pyyaml==6.0.1
++feedparser==6.0.14
++beautifulsoup4==4.15.0
++httpx==0.29.0
++playwright==1.66.0
++bertopic==0.17.4
++scikit-learn==1.10.0
++numpy==2.5.5
++pandas==3.1.2
++sqlalchemy==2.0.59
++psycopg2-binary==2.9.13
++streamlit==1.68.0
++plotly==7.2.0
++pgvector==0.5.1
++lxml==6.2.1
++hdbscan==0.8.44
++umap-learn==0.6.0
++sentence-transformers==6.3.0
++transformers==5.27.0
++huggingface-hub==2.7.0
++torch==2.15.0
++pyyaml==6.0.4
+diff --git a/src/analysis/datasets.py b/src/analysis/datasets.py
+index c8a05d9..c334666 100644
+--- a/src/analysis/datasets.py
++++ b/src/analysis/datasets.py
+@@ -1,6 +1,6 @@
+ """Shared Airflow data dependencies between ingestion and analysis."""
+ 
+-from airflow.datasets import Dataset
++from airflow.sdk import Asset
+ 
+ 
+-ANALYSIS_READY_ARTICLES = Dataset("ip-aktualitaet://articles/analysis-ready")
++ANALYSIS_READY_ARTICLES = Asset("ip-aktualitaet://articles/analysis-ready")
+diff --git a/src/embeddings/local_embeddings.py b/src/embeddings/local_embeddings.py
+index 9da9e1e..1118d5c 100644
+--- a/src/embeddings/local_embeddings.py
++++ b/src/embeddings/local_embeddings.py
+@@ -22,10 +22,10 @@ PROGRESS_LOG_INTERVAL_SECONDS = 30.0
+ def _prepare_model_path(model_name: str) -> str:
+     """Download only the files required by the PyTorch model loader.
+ 
+-    Sentence Transformers 2.2 downloads every file in a model repository by
+-    default, including several large ONNX and OpenVINO exports. Pre-populating
+-    its cache with a filtered snapshot keeps the first worker start small and
+-    makes the subsequent ``SentenceTransformer`` load fully local.
++    A model repository contains several large ONNX and OpenVINO exports.
++    Pre-populating a local directory with a filtered snapshot keeps the first
++    worker start small and makes the subsequent ``SentenceTransformer`` load
++    fully local.
+     """
+ 
+     local_path = Path(model_name).expanduser()
+@@ -41,14 +41,14 @@ def _prepare_model_path(model_name: str) -> str:
+     )
+     model_path = cache_root / repo_id.replace("/", "_")
+     if not (model_path / "modules.json").exists():
+-        from sentence_transformers.util import snapshot_download
++        from huggingface_hub import snapshot_download
+ 
+         LOGGER.info("Downloading filtered PyTorch model snapshot for %s", repo_id)
+         snapshot_download(
+             repo_id,
+-            cache_dir=str(cache_root),
++            local_dir=str(model_path),
+             library_name="sentence-transformers",
+-            ignore_files=[
++            ignore_patterns=[
+                 "flax_model.msgpack",
+                 "rust_model.ot",
+                 "tf_model.h5",
+diff --git a/tests/test_compose_database_config.py b/tests/test_compose_database_config.py
+index 150d285..e9699eb 100644
+--- a/tests/test_compose_database_config.py
++++ b/tests/test_compose_database_config.py
+@@ -43,7 +43,8 @@ class ComposeDatabaseConfigTests(unittest.TestCase):
+         services = self.resolve("local")
+         self.assertIn("postgres-articles", services)
+         self.assertIn("postgres-articles", services["airflow-init"]["depends_on"])
+-        for name in ("airflow-init", "airflow-scheduler", "airflow-webserver", "streamlit-dashboard"):
++        for name in ("airflow-init", "airflow-scheduler", "airflow-apiserver", "airflow-dag-processor",
++                     "streamlit-dashboard"):
+             with self.subTest(service=name):
+                 self.assertEqual(services[name]["environment"]["ARTICLES_DB_MODE"], "local")
+                 self.assertEqual(services[name]["environment"]["ARTICLES_POSTGRES_HOST"], "postgres-articles")
+@@ -54,7 +55,8 @@ class ComposeDatabaseConfigTests(unittest.TestCase):
+         services = self.resolve("server")
+         self.assertNotIn("postgres-articles", services)
+         self.assertIn("postgres", services)
+-        for name in ("airflow-init", "airflow-scheduler", "airflow-webserver", "streamlit-dashboard"):
++        for name in ("airflow-init", "airflow-scheduler", "airflow-apiserver", "airflow-dag-processor",
++                     "streamlit-dashboard"):
+             with self.subTest(service=name):
+                 self.assertNotIn("postgres-articles", services[name].get("depends_on", {}))
+                 self.assertEqual(services[name]["environment"]["ARTICLES_DB_MODE"], "server")
+-- 
+2.54.0 (Apple Git-157)
+
